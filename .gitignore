@@ -1,0 +1,24 @@
+# Dependencies & builds
+node_modules/
+dist/
+.venv/
+.cache/
+*.tsbuildinfo
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Large model artifacts (hosted on Cloudflare R2)
+Devil-X-Models/
+*.gguf
+*.onnx
+*.onnx.data
+*.zip
+devil-x-lora-ckpt/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
