@@ -64,12 +64,6 @@ const stopButton = element<HTMLButtonElement>('stop-button');
 const attachButton = element<HTMLButtonElement>('attach-button');
 const thinkingToggle = element<HTMLButtonElement>('thinking-toggle');
 const attachmentTray = element<HTMLDivElement>('attachment-tray');
-const composerPreparation = element<HTMLDivElement>('composer-preparation');
-const composerPreparationLabel = element<HTMLSpanElement>('composer-preparation-label');
-const composerPreparationPercent = element<HTMLElement>('composer-preparation-percent');
-const composerPreparationFill = element<HTMLDivElement>('composer-preparation-fill');
-const composerPreparationRetry = element<HTMLButtonElement>('composer-preparation-retry');
-const composerPreparationCancel = element<HTMLButtonElement>('composer-preparation-cancel');
 const fileInput = element<HTMLInputElement>('file-input');
 const modelPill = element<HTMLButtonElement>('model-pill');
 const activeModelName = element<HTMLSpanElement>('active-model-name');
@@ -129,9 +123,25 @@ const objectUrls = new Set<string>();
 const sessionReadyModels = new Set<string>();
 const processingAttachmentIds = new Set<string>();
 const inlineModelPromises: Partial<Record<AppMode, Promise<boolean>>> = {};
-let failedInlineMode: AppMode | null = null;
-let promptedModelMode: AppMode | null = null;
 let inlinePreparationVersion = 0;
+const CONFIRMED_MODEL_KEY = 'devilx.confirmedModel';
+
+function getConfirmedModelId(): string | null {
+  try {
+    return localStorage.getItem(CONFIRMED_MODEL_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function setConfirmedModelId(modelId: string | null): void {
+  try {
+    if (modelId) localStorage.setItem(CONFIRMED_MODEL_KEY, modelId);
+    else localStorage.removeItem(CONFIRMED_MODEL_KEY);
+  } catch {
+    // Ignore storage quota / private mode errors.
+  }
+}
 
 async function modelIsCached(model: ModelDescriptor): Promise<boolean> {
   if (sessionReadyModels.has(model.id)) return true;
@@ -142,6 +152,9 @@ async function modelIsCached(model: ModelDescriptor): Promise<boolean> {
 }
 
 function selectedModel(mode = activeMode): ModelDescriptor {
+  const confirmed = getConfirmedModelId();
+  const confirmedModel = confirmed ? getModel(confirmed) : undefined;
+  if (confirmedModel?.mode === mode) return confirmedModel;
   const selected = getModel(preferences.selectedModelByMode[mode]);
   return selected?.mode === mode ? selected : recommendedModel(mode);
 }
@@ -247,53 +260,9 @@ function updateRuntimeBadge(): void {
   if (!badge) return;
   const hw = capabilities?.webgpu ? 'WebGPU' : 'CPU';
   const loaded = sessionReadyModels.has(selectedModel().id);
-  badge.textContent = loaded ? `${hw} · Loaded` : `${hw} · RAM Free`;
+  const loadingNow = Boolean(inlineModelPromises[activeMode]);
+  badge.textContent = loaded ? `${hw} · Loaded` : loadingNow ? `${hw} · Loading…` : `${hw} · RAM Free`;
   badge.classList.toggle('loaded', loaded);
-}
-
-function showManualModelPrompt(mode: AppMode, failed = false): void {
-  const model = selectedModel(mode);
-  promptedModelMode = mode;
-  composerPreparation.classList.remove('hidden');
-  composerPreparationLabel.textContent = failed ? `${model.name} could not load` : `Load ${model.name} to continue`;
-  composerPreparationPercent.textContent = failed ? '' : formatBytes(model.downloadBytes);
-  composerPreparationFill.style.width = '0%';
-  composerPreparationRetry.textContent = failed ? 'Retry' : 'Load model';
-  composerPreparationRetry.classList.remove('hidden');
-  composerPreparationCancel.classList.add('hidden');
-  updateSendState();
-}
-
-let composerPromptSeq = 0;
-
-function syncComposerModelPrompt(): void {
-  const model = selectedModel();
-  const composerIsRelevant = activeMode === 'text' || attachments.size > 0 || Boolean(currentConversation?.messages.length);
-  if (!composerIsRelevant) return;
-  if (sessionReadyModels.has(model.id)) {
-    if (!inlineModelPromises[activeMode] && failedInlineMode !== activeMode) composerPreparation.classList.add('hidden');
-    updateSendState();
-    return;
-  }
-  if (inlineModelPromises[activeMode]) {
-    updateSendState();
-    return;
-  }
-  if (failedInlineMode === activeMode) {
-    showManualModelPrompt(activeMode, true);
-    return;
-  }
-  const seq = ++composerPromptSeq;
-  void modelIsCached(model).then((cached) => {
-    if (seq !== composerPromptSeq || selectedModel().id !== model.id || inlineModelPromises[activeMode]) return;
-    if (cached || sessionReadyModels.has(model.id)) {
-      composerPreparation.classList.add('hidden');
-    } else {
-      showManualModelPrompt(activeMode, false);
-    }
-    updateSendState();
-  });
-  updateSendState();
 }
 
 function resizePrompt(): void {
@@ -325,9 +294,11 @@ function showSettings(): void {
 
 function updateModeNavigation(): void {
   attachButton.setAttribute('aria-label', 'Attach document');
-  const model = selectedModel();
-  activeModelName.textContent = model.name;
-  const supportsThinking = model.supportsThinking === true;
+  const confirmedId = getConfirmedModelId();
+  const confirmedModel = confirmedId ? getModel(confirmedId) : undefined;
+  const model = confirmedModel ?? selectedModel();
+  activeModelName.textContent = confirmedModel ? confirmedModel.name : 'Select model';
+  const supportsThinking = Boolean(confirmedModel && model.supportsThinking === true);
   thinkingToggle.classList.toggle('hidden', !supportsThinking);
   thinkingToggle.setAttribute('aria-pressed', 'true');
   thinkingToggle.setAttribute('aria-label', 'Thinking enabled');
@@ -339,7 +310,7 @@ async function renderEmptyState(): Promise<void> {
   if (currentConversation?.messages.length || attachments.size) {
     emptyState.classList.add('hidden');
     composerDock.classList.remove('hidden');
-    syncComposerModelPrompt();
+    updateSendState();
     return;
   }
   emptyState.classList.remove('hidden');
@@ -349,7 +320,7 @@ async function renderEmptyState(): Promise<void> {
   emptyDescription.textContent = 'Uncensored, private AI running directly on your device.';
   emptyPrimary.textContent = 'Start typing';
   emptyPrimary.dataset.action = 'focus';
-  syncComposerModelPrompt();
+  updateSendState();
 }
 
 async function ensureConversation(): Promise<ConversationRecordV1> {
@@ -487,7 +458,7 @@ async function renderConversation(): Promise<void> {
   composerDock.classList.remove('hidden');
   renderAttachmentTray();
   chatMessages.scrollTop = chatMessages.scrollHeight;
-  syncComposerModelPrompt();
+  updateSendState();
 }
 
 async function appendMessageElement(message: PersistedMessageV1): Promise<HTMLElement> {
@@ -649,9 +620,10 @@ async function renderModels(): Promise<void> {
     copy.querySelector('h3')!.textContent = model.name;
     copy.querySelector('p')!.textContent = model.description;
     const meta = copy.querySelector('.model-meta')!;
-    const isLoaded = sessionReadyModels.has(model.id) && loadedModelByMode[mode] === model.id;
-    const statusBadge = isLoaded
-      ? 'Loaded'
+    const confirmedId = getConfirmedModelId();
+    const isConfirmed = confirmedId === model.id && cached;
+    const statusBadge = isConfirmed
+      ? 'Selected'
       : cached
         ? 'Downloaded'
         : isActiveDownload
@@ -671,8 +643,19 @@ async function renderModels(): Promise<void> {
     if (isActiveDownload) {
       choose.textContent = 'View progress';
       choose.addEventListener('click', () => showDownloadView(model, false));
+    } else if (cached) {
+      choose.textContent = isConfirmed ? 'Selected' : 'Select model';
+      choose.disabled = isConfirmed;
+      choose.addEventListener('click', async () => {
+        preferences.selectedModelByMode[model.mode] = model.id;
+        savePreferences(preferences);
+        setConfirmedModelId(model.id);
+        updateModeNavigation();
+        showToast(`${model.name} selected.`, 'success');
+        await renderModels();
+      });
     } else {
-      choose.textContent = cached ? (isLoaded ? 'Use model' : 'Load model') : (hasPartial ? 'Resume' : 'Download');
+      choose.textContent = hasPartial ? 'Resume' : 'Download';
       choose.addEventListener('click', () => void selectAndLoadModel(model));
     }
     actions.append(choose);
@@ -695,6 +678,8 @@ async function renderModels(): Promise<void> {
         markModelCompleted(model, false);
         sessionReadyModels.delete(model.id);
         if (loadedModelByMode[mode] === model.id) loadedModelByMode[mode] = undefined;
+        if (getConfirmedModelId() === model.id) setConfirmedModelId(null);
+        updateModeNavigation();
         showToast(`${model.name} deleted.`, 'success');
         await renderModels();
         await renderEmptyState();
@@ -767,11 +752,8 @@ function cancelActiveDownload(): void {
   if (activeModel && !sessionReadyModels.has(activeModel.id) && !isModelCompleted(activeModel)) {
     markModelCompleted(activeModel, false);
   }
-  composerPreparationCancel.classList.add('hidden');
-  if (activeModel && !sessionReadyModels.has(activeModel.id)) {
-    showManualModelPrompt(activeModel.mode, false);
-  }
   modelModalBackdrop.classList.add('hidden');
+  updateSendState();
   void (async () => {
     const partial = activeModel ? await getPartialModelState(activeModel.id, activeModel.revision) : null;
     if (partial && partial.bytes > 0 && !partial.complete) {
@@ -785,13 +767,8 @@ function cancelActiveDownload(): void {
 
 function closeModelPicker(): void {
   if (downloading || (activeDownloadModelId && inlineModelPromises[activeMode])) {
-    const activeModel = (activeDownloadModelId ? getModel(activeDownloadModelId) : null) ?? selectedModel(loadingModelMode ?? activeMode);
     modelModalBackdrop.classList.add('hidden');
-    if (lastDownloadProgress) {
-      updateInlineProgress(activeModel, lastDownloadProgress);
-    } else {
-      updateInlineProgress(activeModel, { status: 'downloading', loaded: 0, total: activeModel.downloadBytes, percent: 0, file: 'Starting…' });
-    }
+    updateSendState();
     return;
   }
   if (downloadButtonMode === 'continue') {
@@ -808,34 +785,11 @@ function updateDownloadProgress(progress: EngineProgress): void {
   downloadProgressText.textContent = `${formatBytes(progress.loaded)} of ${formatBytes(progress.total)} · ${progress.percent}%`;
   if (activeDownloadModelId) {
     updateLiveModelBadge(activeDownloadModelId, progress);
-    const activeModel = getModel(activeDownloadModelId);
-    if (activeModel && modelModalBackdrop.classList.contains('hidden')) {
-      updateInlineProgress(activeModel, progress);
-    }
   }
 }
 
 function completedDownloadProgress(): EngineProgress | null {
   return lastDownloadProgress;
-}
-
-function updateInlineProgress(model: ModelDescriptor, progress: EngineProgress): void {
-  lastDownloadProgress = progress;
-  composerPreparation.classList.remove('hidden');
-  composerPreparationRetry.classList.add('hidden');
-  composerPreparationCancel.classList.remove('hidden');
-  composerPreparationLabel.textContent = progress.status === 'warming'
-    ? `Preparing ${model.name}…`
-    : `Loading ${model.name} · ${formatBytes(progress.loaded)} of ${formatBytes(progress.total)}`;
-  composerPreparationPercent.textContent = `${progress.percent}%`;
-  composerPreparationFill.style.width = `${progress.percent}%`;
-  updateLiveModelBadge(model.id, progress);
-  if (!downloadPanel.classList.contains('hidden') && activeDownloadModelId === model.id) {
-    downloadStage.textContent = progress.status === 'warming' ? 'Preparing the local runtime…' : `Downloading ${progress.file ?? 'model files'}…`;
-    downloadProgress.style.width = `${progress.percent}%`;
-    downloadProgressText.textContent = `${formatBytes(progress.loaded)} of ${formatBytes(progress.total)} · ${progress.percent}%`;
-  }
-  updateSendState();
 }
 
 async function prepareModelInline(mode: AppMode): Promise<boolean> {
@@ -860,9 +814,11 @@ async function prepareModelInline(mode: AppMode): Promise<boolean> {
         await requestPersistentStorage();
       }
       activeDownloadModelId = model.id;
-      updateInlineProgress(model, { status: 'downloading', loaded: 0, total: model.downloadBytes, percent: 0, file: 'Starting…' });
       const onProgress = (progress: EngineProgress) => {
-        if (version === inlinePreparationVersion) updateInlineProgress(model, progress);
+        if (version === inlinePreparationVersion) {
+          lastDownloadProgress = progress;
+          updateLiveModelBadge(model.id, progress);
+        }
       };
       const backend = capabilities.webgpu ? 'webgpu' : 'wasm';
       if (loadedModelByMode.text && loadedModelByMode.text !== model.id) {
@@ -875,32 +831,18 @@ async function prepareModelInline(mode: AppMode): Promise<boolean> {
       activeDownloadModelId = null;
       loadedModelByMode[mode] = model.id;
       sessionReadyModels.add(model.id);
-      failedInlineMode = null;
-      promptedModelMode = null;
-      if (version === inlinePreparationVersion) {
-        composerPreparationLabel.textContent = `${model.name} is ready`;
-        composerPreparationPercent.textContent = '100%';
-        composerPreparationFill.style.width = '100%';
-        composerPreparationCancel.classList.add('hidden');
-      }
       return true;
     } catch (error) {
       if (activeDownloadModelId === model.id) activeDownloadModelId = null;
       if (isCancellationError(error)) {
         return false;
       }
-      failedInlineMode = mode;
       const message = error instanceof Error ? error.message : String(error);
-      composerPreparation.classList.remove('hidden');
-      showManualModelPrompt(mode, true);
       showToast(`Model setup failed: ${message}`, 'error', 8000);
       return false;
     } finally {
       delete inlineModelPromises[mode];
       updateSendState();
-      if (!failedInlineMode) setTimeout(() => {
-        if (!Object.keys(inlineModelPromises).length && !processingAttachmentIds.size) composerPreparation.classList.add('hidden');
-      }, 900);
     }
   })();
   inlineModelPromises[mode] = task;
@@ -946,21 +888,21 @@ async function selectAndLoadModel(model: ModelDescriptor): Promise<void> {
     await textEngine.initialize(model, backend, updateDownloadProgress);
     markModelCompleted(model, true);
     activeDownloadModelId = null;
-    loadedModelByMode[model.mode] = model.id;
-    sessionReadyModels.add(model.id);
-    if (failedInlineMode === model.mode) failedInlineMode = null;
-    if (promptedModelMode === model.mode) promptedModelMode = null;
+    // Keep RAM free after downloading; model loads on demand when a message is sent.
+    await textEngine.dispose().catch(() => undefined);
+    textEngine = createTextEngine();
+    loadedModelByMode[model.mode] = undefined;
+    sessionReadyModels.delete(model.id);
     const completedProgress = completedDownloadProgress();
     const finalLoaded = completedProgress?.loaded || model.downloadBytes;
     const finalTotal = completedProgress?.total || finalLoaded;
     downloadProgress.style.width = '100%';
     downloadProgressText.textContent = `${formatBytes(finalTotal)} of ${formatBytes(finalTotal)} · 100%`;
-    downloadStage.textContent = 'Ready on this device.';
-    showToast(`${model.name} is ready.`, 'success');
+    downloadStage.textContent = 'Download complete.';
+    showToast(`${model.name} downloaded. Click Select model to use it.`, 'success');
     downloading = false;
     loadingModelMode = null;
     await renderEmptyState();
-    syncComposerModelPrompt();
     if (requestedAttachmentKind) {
       downloadButtonMode = 'continue';
       downloadTitle.textContent = 'Devil-X ready';
@@ -969,7 +911,9 @@ async function selectAndLoadModel(model: ModelDescriptor): Promise<void> {
       cancelDownload.classList.remove('secondary-action');
       cancelDownload.classList.add('primary-action');
     } else {
-      modelModalBackdrop.classList.add('hidden');
+      downloadPanel.classList.add('hidden');
+      modelList.classList.remove('hidden');
+      await renderModels();
     }
   } catch (error) {
     downloading = false;
@@ -991,9 +935,15 @@ async function selectAndLoadModel(model: ModelDescriptor): Promise<void> {
 }
 
 async function ensureModel(mode: AppMode): Promise<boolean> {
-  const ready = sessionReadyModels.has(selectedModel(mode).id);
-  if (!ready) showManualModelPrompt(mode);
-  return ready;
+  const model = selectedModel(mode);
+  const confirmed = getConfirmedModelId() === model.id;
+  const cached = confirmed && await modelIsCached(model);
+  if (!cached) {
+    showToast('Select and download a model first.', 'error');
+    await openModelPicker();
+    return false;
+  }
+  return true;
 }
 
 async function beginAttachment(kind: 'document'): Promise<void> {
@@ -1024,7 +974,7 @@ async function handleFile(file: File, kind: 'document'): Promise<void> {
   emptyState.classList.add('hidden');
   composerDock.classList.remove('hidden');
   renderAttachmentTray();
-  syncComposerModelPrompt();
+  updateSendState();
   if (activeMode !== 'text' || sessionReadyModels.has(selectedModel('text').id)) promptInput.focus();
   void finishAttachmentPreparation(attachment, file);
 }
@@ -1197,6 +1147,7 @@ async function sendTextMessage(prompt: string): Promise<void> {
   if (!prompt && !pendingAttachmentIds.length) return;
   const finalPrompt = prompt || 'Summarize the attached content.';
   const model = selectedModel('text');
+  if (!await ensureModel('text')) return;
   if (!sessionReadyModels.has(model.id)) {
     const ready = await prepareModelInline('text');
     if (!ready) return;
@@ -1263,7 +1214,7 @@ async function runGeneration(finalPrompt: string): Promise<void> {
       textEngine = createTextEngine();
       loadedModelByMode.text = undefined;
       sessionReadyModels.delete(model.id);
-      syncComposerModelPrompt();
+      updateRuntimeBadge();
     }
   }
 }
@@ -1289,7 +1240,7 @@ async function updateSettings(): Promise<void> {
   for (const { model } of cachedStates.filter((state) => state.cached)) {
     const row = document.createElement('div'); row.className = 'downloaded-entry';
     const copy = document.createElement('div'); copy.innerHTML = `<strong></strong><span></span>`; copy.querySelector('strong')!.textContent = model.name; copy.querySelector('span')!.textContent = `${model.mode} · ${formatBytes(model.downloadBytes)}`;
-    const remove = document.createElement('button'); remove.textContent = 'Delete'; remove.addEventListener('click', async () => { await removeModelFromCache(model); markModelCompleted(model, false); sessionReadyModels.delete(model.id); if (loadedModelByMode[model.mode] === model.id) loadedModelByMode[model.mode] = undefined; showToast(`${model.name} deleted.`, 'success'); syncComposerModelPrompt(); await updateSettings(); });
+    const remove = document.createElement('button'); remove.textContent = 'Delete'; remove.addEventListener('click', async () => { await removeModelFromCache(model); markModelCompleted(model, false); sessionReadyModels.delete(model.id); if (loadedModelByMode[model.mode] === model.id) loadedModelByMode[model.mode] = undefined; if (getConfirmedModelId() === model.id) setConfirmedModelId(null); updateModeNavigation(); showToast(`${model.name} deleted.`, 'success'); await updateSettings(); });
     row.append(copy, remove); list.append(row);
   }
   if (!list.children.length) list.textContent = 'No downloaded models detected.';
@@ -1519,13 +1470,6 @@ function bindEvents(): void {
   promptInput.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendCurrentMessage(); } });
   sendButton.addEventListener('click', () => void sendCurrentMessage());
   stopButton.addEventListener('click', () => { textEngine.cancel(); setBusy(false); showToast('Generation stopped.'); });
-  composerPreparationRetry.addEventListener('click', () => {
-    const mode = promptedModelMode ?? failedInlineMode;
-    failedInlineMode = null;
-    composerPreparationRetry.classList.add('hidden');
-    if (mode) void prepareModelInline(mode);
-  });
-  composerPreparationCancel.addEventListener('click', () => cancelActiveDownload());
   element('clear-history-button').addEventListener('click', async () => { if (!await confirmAction('Delete every saved conversation and attachment from this browser? Downloaded models will remain.')) return; await clearHistory(); await startNewConversation(); await updateSettings(); showToast('Local history cleared.', 'success'); });
   element('replay-onboarding').addEventListener('click', showOnboarding);
   element('confirm-cancel').addEventListener('click', () => resolveConfirmation(false)); element('confirm-accept').addEventListener('click', () => resolveConfirmation(true));
@@ -1550,7 +1494,7 @@ async function handleEmptyAction(action?: string): Promise<void> {
   if (action === 'model') return openModelPicker();
   if (action === 'focus') {
     composerDock.classList.remove('hidden');
-    syncComposerModelPrompt();
+    updateSendState();
     if (!promptInput.disabled) promptInput.focus();
     return;
   }
@@ -1568,6 +1512,18 @@ async function initialize(): Promise<void> {
   }
   activeMode = preferences.activeMode;
   updateModeNavigation();
+  const confirmedId = getConfirmedModelId();
+  if (confirmedId) {
+    const confirmedModel = getModel(confirmedId);
+    if (!confirmedModel || !(await modelIsCached(confirmedModel).catch(() => false))) {
+      setConfirmedModelId(null);
+      updateModeNavigation();
+    } else if (preferences.selectedModelByMode[confirmedModel.mode] !== confirmedModel.id) {
+      preferences.selectedModelByMode[confirmedModel.mode] = confirmedModel.id;
+      savePreferences(preferences);
+      updateModeNavigation();
+    }
+  }
   await Promise.all([renderRecents(), renderEmptyState()]);
   if (!preferences.onboardingComplete) showOnboarding();
   if ('serviceWorker' in navigator && import.meta.env.PROD) {

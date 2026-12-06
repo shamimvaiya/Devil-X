@@ -7,7 +7,100 @@ import { splitThinkingOutput } from './thinking';
 
 declare const self: DedicatedWorkerGlobalScope;
 
-type TextPipeline = ((messages: ChatMessage[], options: Record<string, unknown>) => Promise<unknown>) & {
+function toFloat16Data(src: Float32Array): Uint16Array | ArrayLike<number> {
+  if (typeof Float16Array !== 'undefined' && typeof Float16Array.from === 'function') {
+    return Float16Array.from(src);
+  }
+  const out = new Uint16Array(src.length);
+  const f32View = new Float32Array(1);
+  const u32View = new Uint32Array(f32View.buffer);
+  for (let i = 0; i < src.length; i += 1) {
+    f32View[0] = src[i] ?? 0;
+    const x = u32View[0] ?? 0;
+    const sign = (x >>> 16) & 0x8000;
+    const exp = ((x >>> 23) & 0xff) - 127 + 15;
+    const mant = x & 0x7fffff;
+    if (exp <= 0) {
+      out[i] = sign;
+    } else if (exp >= 31) {
+      out[i] = sign | 0x7c00;
+    } else {
+      out[i] = sign | (exp << 10) | (mant >>> 13);
+    }
+  }
+  return out;
+}
+
+function patchFloat16KvCache(
+  pipelineInstance: unknown,
+  TensorCtor: typeof import('@huggingface/transformers').Tensor
+): void {
+  const sessions = (pipelineInstance as {
+    model?: {
+      sessions?: Record<string, {
+        inputMetadata?: Array<{ name: string; type?: string }>;
+        run?: (feeds: Record<string, unknown>, ...args: unknown[]) => Promise<Record<string, unknown>>;
+      }>;
+    };
+  })?.model?.sessions;
+  if (!sessions) return;
+
+  for (const session of Object.values(sessions)) {
+    if (!session?.inputMetadata || typeof session.run !== 'function') continue;
+    const expectedTypes = new Map<string, string>();
+    for (const meta of session.inputMetadata) {
+      if (meta.name && meta.type) expectedTypes.set(meta.name, meta.type);
+    }
+    const origRun = session.run.bind(session);
+    session.run = async (feeds: Record<string, unknown>, ...args: unknown[]) => {
+      for (const [name, raw] of Object.entries(feeds)) {
+        if (expectedTypes.get(name) !== 'float16') continue;
+        const tensor = raw as {
+          type?: string;
+          dims?: number[];
+          location?: string;
+          cpuData?: Float32Array;
+          getData?: () => Promise<Float32Array>;
+          dispose?: () => void;
+        } | null;
+        if (!tensor || tensor.type !== 'float32' || !tensor.dims) continue;
+        const f32 = tensor.location === 'gpu-buffer' && typeof tensor.getData === 'function'
+          ? await tensor.getData()
+          : tensor.cpuData;
+        if (!(f32 instanceof Float32Array)) continue;
+        const f16 = toFloat16Data(f32);
+        const replacement = new TensorCtor('float16', f16 as never, tensor.dims);
+        if (tensor.location === 'gpu-buffer' && typeof tensor.dispose === 'function') {
+          tensor.dispose();
+        }
+        feeds[name] = (replacement as unknown as { ort_tensor: unknown }).ort_tensor;
+      }
+      return origRun(feeds, ...args);
+    };
+  }
+}
+
+function formatGemmaPrompt(messages: ChatMessage[]): string {
+  let systemText = '';
+  const turns: ChatMessage[] = [];
+  for (const msg of messages) {
+    if (msg.role === 'system') {
+      systemText = systemText ? `${systemText}\n\n${msg.content}` : msg.content;
+    } else {
+      turns.push(msg);
+    }
+  }
+  let prompt = '';
+  turns.forEach((msg, index) => {
+    const role = msg.role === 'assistant' ? 'model' : 'user';
+    const prefix = index === 0 && role === 'user' && systemText ? `${systemText}\n\n` : '';
+    prompt += `<start_of_turn>${role}\n${prefix}${msg.content.trim()}<end_of_turn>\n`;
+  });
+  prompt += '<start_of_turn>model\n';
+  return prompt;
+}
+
+type TextPipeline = ((input: ChatMessage[] | string, options: Record<string, unknown>) => Promise<unknown>) & {
   tokenizer: unknown;
   dispose?: () => Promise<void> | void;
 };
@@ -61,7 +154,7 @@ async function loadModel(requestId: string, model: ModelDescriptor, backend: 'we
   generator = null;
 
   if (!transformersModule) await initializeRuntime();
-  const { pipeline, InterruptableStoppingCriteria } = transformersModule!;
+  const { pipeline, InterruptableStoppingCriteria, Tensor } = transformersModule!;
   stoppingCriteria = new InterruptableStoppingCriteria();
 
   const selectedDtype = model.dtype[backend];
@@ -138,6 +231,7 @@ async function loadModel(requestId: string, model: ModelDescriptor, backend: 'we
       });
     }
   }) as unknown as TextPipeline;
+  patchFloat16KvCache(generator, Tensor);
   loadedModelId = model.id;
   post({ type: 'ready', requestId, modelId: model.id });
 }
@@ -172,13 +266,15 @@ async function generate(requestId: string, messages: ChatMessage[], maxNewTokens
       tokenCount += tokens.length;
     }
   });
-  const output = await generator(messages, {
+  const hasChatTemplate = Boolean((generator.tokenizer as { chat_template?: string } | null)?.chat_template);
+  const input = hasChatTemplate ? messages : formatGemmaPrompt(messages);
+  const output = await generator(input, {
     max_new_tokens: maxNewTokens,
     do_sample: temperature > 0,
     ...(temperature > 0 ? { temperature, top_p: topP } : {}),
+    ...(hasChatTemplate ? { tokenizer_encode_kwargs: { enable_thinking: enableThinking } } : { return_full_text: false }),
     streamer,
-    stopping_criteria: [stoppingCriteria],
-    tokenizer_encode_kwargs: { enable_thinking: enableThinking }
+    stopping_criteria: [stoppingCriteria]
   });
   const parsed = splitThinkingOutput(outputText(output) || streamed);
   post({
