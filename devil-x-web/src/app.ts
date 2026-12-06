@@ -135,6 +135,8 @@ let inlinePreparationVersion = 0;
 
 async function modelIsCached(model: ModelDescriptor): Promise<boolean> {
   if (sessionReadyModels.has(model.id)) return true;
+  const opfs = await getPartialModelState(model.id, model.revision).catch(() => null);
+  if (opfs?.complete && opfs.bytes > 0) return true;
   if (!isModelCompleted(model)) return false;
   return await isModelCached(model).catch(() => false);
 }
@@ -262,15 +264,35 @@ function showManualModelPrompt(mode: AppMode, failed = false): void {
   updateSendState();
 }
 
+let composerPromptSeq = 0;
+
 function syncComposerModelPrompt(): void {
   const model = selectedModel();
   const composerIsRelevant = activeMode === 'text' || attachments.size > 0 || Boolean(currentConversation?.messages.length);
   if (!composerIsRelevant) return;
   if (sessionReadyModels.has(model.id)) {
     if (!inlineModelPromises[activeMode] && failedInlineMode !== activeMode) composerPreparation.classList.add('hidden');
-  } else if (!inlineModelPromises[activeMode]) {
-    showManualModelPrompt(activeMode, failedInlineMode === activeMode);
+    updateSendState();
+    return;
   }
+  if (inlineModelPromises[activeMode]) {
+    updateSendState();
+    return;
+  }
+  if (failedInlineMode === activeMode) {
+    showManualModelPrompt(activeMode, true);
+    return;
+  }
+  const seq = ++composerPromptSeq;
+  void modelIsCached(model).then((cached) => {
+    if (seq !== composerPromptSeq || selectedModel().id !== model.id || inlineModelPromises[activeMode]) return;
+    if (cached || sessionReadyModels.has(model.id)) {
+      composerPreparation.classList.add('hidden');
+    } else {
+      showManualModelPrompt(activeMode, false);
+    }
+    updateSendState();
+  });
   updateSendState();
 }
 
@@ -627,13 +649,16 @@ async function renderModels(): Promise<void> {
     copy.querySelector('h3')!.textContent = model.name;
     copy.querySelector('p')!.textContent = model.description;
     const meta = copy.querySelector('.model-meta')!;
-    const statusBadge = cached
-      ? 'Downloaded'
-      : isActiveDownload
-        ? `Downloading · ${lastDownloadProgress?.percent ?? 0}%`
-        : hasPartial
-          ? `${formatBytes(partial!.bytes)} / ${formatBytes(model.downloadBytes)} paused`
-          : 'Not downloaded';
+    const isLoaded = sessionReadyModels.has(model.id) && loadedModelByMode[mode] === model.id;
+    const statusBadge = isLoaded
+      ? 'Loaded'
+      : cached
+        ? 'Downloaded'
+        : isActiveDownload
+          ? `Downloading · ${lastDownloadProgress?.percent ?? 0}%`
+          : hasPartial
+            ? `${formatBytes(partial!.bytes)} / ${formatBytes(model.downloadBytes)} paused`
+            : 'Not downloaded';
     for (const [index, value] of [formatBytes(model.downloadBytes), model.license, 'WebGPU', statusBadge].entries()) {
       const badge = document.createElement('span');
       badge.textContent = value;
@@ -647,7 +672,7 @@ async function renderModels(): Promise<void> {
       choose.textContent = 'View progress';
       choose.addEventListener('click', () => showDownloadView(model, false));
     } else {
-      choose.textContent = cached ? (selectedModel().id === model.id ? 'Use model' : 'Select') : (hasPartial ? 'Resume' : 'Download');
+      choose.textContent = cached ? (isLoaded ? 'Use model' : 'Load model') : (hasPartial ? 'Resume' : 'Download');
       choose.addEventListener('click', () => void selectAndLoadModel(model));
     }
     actions.append(choose);
@@ -660,17 +685,17 @@ async function renderModels(): Promise<void> {
     } else if (cached || hasPartial) {
       const remove = document.createElement('button');
       remove.className = 'remove-model';
-      remove.textContent = 'Remove';
+      remove.textContent = 'Delete';
       remove.addEventListener('click', async () => {
         const promptText = cached
-          ? `Remove the downloaded files for ${model.name}?`
+          ? `Delete the downloaded files for ${model.name}?`
           : `Delete the paused partial download (${formatBytes(partial!.bytes)}) for ${model.name}?`;
         if (!await confirmAction(promptText)) return;
         await removeModelFromCache(model);
         markModelCompleted(model, false);
         sessionReadyModels.delete(model.id);
         if (loadedModelByMode[mode] === model.id) loadedModelByMode[mode] = undefined;
-        showToast(`${model.name} removed.`, 'success');
+        showToast(`${model.name} deleted.`, 'success');
         await renderModels();
         await renderEmptyState();
       });
@@ -1264,7 +1289,7 @@ async function updateSettings(): Promise<void> {
   for (const { model } of cachedStates.filter((state) => state.cached)) {
     const row = document.createElement('div'); row.className = 'downloaded-entry';
     const copy = document.createElement('div'); copy.innerHTML = `<strong></strong><span></span>`; copy.querySelector('strong')!.textContent = model.name; copy.querySelector('span')!.textContent = `${model.mode} · ${formatBytes(model.downloadBytes)}`;
-    const remove = document.createElement('button'); remove.textContent = 'Remove'; remove.addEventListener('click', async () => { await removeModelFromCache(model); sessionReadyModels.delete(model.id); showToast(`${model.name} removed.`, 'success'); await updateSettings(); });
+    const remove = document.createElement('button'); remove.textContent = 'Delete'; remove.addEventListener('click', async () => { await removeModelFromCache(model); markModelCompleted(model, false); sessionReadyModels.delete(model.id); if (loadedModelByMode[model.mode] === model.id) loadedModelByMode[model.mode] = undefined; showToast(`${model.name} deleted.`, 'success'); syncComposerModelPrompt(); await updateSettings(); });
     row.append(copy, remove); list.append(row);
   }
   if (!list.children.length) list.textContent = 'No downloaded models detected.';

@@ -6,8 +6,22 @@ export interface OpfsPartialMeta {
   total: number;
   etag: string;
   complete: boolean;
+  bytes?: number;
   updatedAt: number;
 }
+
+interface FileSystemSyncAccessHandleLike {
+  getSize(): number;
+  truncate(newSize: number): void;
+  write(buffer: ArrayBufferView, options?: { at?: number }): number;
+  read(buffer: ArrayBufferView, options?: { at?: number }): number;
+  flush(): void;
+  close(): void;
+}
+
+type FileHandleWithSync = FileSystemFileHandle & {
+  createSyncAccessHandle?: () => Promise<FileSystemSyncAccessHandleLike>;
+};
 
 export interface PartialModelState {
   bytes: number;
@@ -88,11 +102,17 @@ export async function getPartialModelState(modelId: string, revision: string): P
   try {
     for await (const [name, entry] of (dir as unknown as AsyncIterable<[string, FileSystemHandle]>)) {
       if (entry.kind === 'file' && name !== 'meta.json') {
-        const file = await (entry as FileSystemFileHandle).getFile();
+        let bytes = meta.bytes ?? 0;
+        try {
+          const file = await (entry as FileSystemFileHandle).getFile();
+          bytes = file.size;
+        } catch {
+          // If the worker holds a SyncAccessHandle during download, fall back to meta.bytes.
+        }
         return {
-          bytes: file.size,
+          bytes,
           total: meta.total,
-          complete: meta.complete,
+          complete: meta.complete && meta.total > 0 && bytes >= meta.total,
           updatedAt: meta.updatedAt
         };
       }
@@ -175,6 +195,51 @@ async function downloadWithoutOpfs(
   return result;
 }
 
+const READ_CHUNK_BYTES = 32 * 1024 * 1024;
+
+async function readOpfsFileBytes(fileHandle: FileSystemFileHandle): Promise<Uint8Array> {
+  const syncCapable = fileHandle as FileHandleWithSync;
+  if (typeof syncCapable.createSyncAccessHandle === 'function') {
+    const syncHandle = await syncCapable.createSyncAccessHandle();
+    try {
+      const size = syncHandle.getSize();
+      const result = new Uint8Array(size);
+      let pos = 0;
+      while (pos < size) {
+        const end = Math.min(pos + READ_CHUNK_BYTES, size);
+        const read = syncHandle.read(result.subarray(pos, end), { at: pos });
+        if (read <= 0) break;
+        pos += read;
+      }
+      return result;
+    } finally {
+      syncHandle.close();
+    }
+  }
+
+  const file = await fileHandle.getFile();
+  const size = file.size;
+  const result = new Uint8Array(size);
+  let pos = 0;
+  while (pos < size) {
+    const end = Math.min(pos + READ_CHUNK_BYTES, size);
+    const chunk = new Uint8Array(await file.slice(pos, end).arrayBuffer());
+    result.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return result;
+}
+
+function writeAllSync(syncHandle: FileSystemSyncAccessHandleLike, data: Uint8Array, at: number): number {
+  let written = 0;
+  while (written < data.byteLength) {
+    const n = syncHandle.write(data.subarray(written), { at: at + written });
+    if (n <= 0) throw new Error('Failed to write model chunk to OPFS.');
+    written += n;
+  }
+  return written;
+}
+
 export async function downloadResumableFile(options: ResumableDownloadOptions): Promise<Uint8Array> {
   const { url, modelId, revision, fileName, expectedTotal, signal, onProgress } = options;
   const dir = await getModelDir(modelId, revision, true);
@@ -184,13 +249,26 @@ export async function downloadResumableFile(options: ResumableDownloadOptions): 
 
   const safeFile = safeSegment(fileName);
   const fileHandle = await dir.getFileHandle(safeFile, { create: true });
-  const existingFile = await fileHandle.getFile();
-  let meta = await readMeta(dir);
-  let offset = existingFile.size;
+  const syncCapable = fileHandle as FileHandleWithSync;
+  const useSyncHandle = typeof syncCapable.createSyncAccessHandle === 'function';
+
+  const meta = await readMeta(dir);
+  let offset: number;
+  if (useSyncHandle) {
+    const probeHandle = await syncCapable.createSyncAccessHandle!();
+    try {
+      offset = probeHandle.getSize();
+    } finally {
+      probeHandle.close();
+    }
+  } else {
+    const existingFile = await fileHandle.getFile();
+    offset = existingFile.size;
+  }
 
   if (meta?.complete && meta.total > 0 && offset === meta.total) {
     onProgress?.(meta.total, meta.total);
-    return new Uint8Array(await existingFile.arrayBuffer());
+    return readOpfsFileBytes(fileHandle);
   }
 
   if (meta && meta.total > 0 && offset > meta.total) {
@@ -204,87 +282,136 @@ export async function downloadResumableFile(options: ResumableDownloadOptions): 
     onProgress?.(offset, total);
   }
 
-  while (total === 0 || offset < total) {
-    if (signal?.aborted) {
-      throw new DOMException('Model setup was cancelled.', 'AbortError');
+  const syncHandle = useSyncHandle ? await syncCapable.createSyncAccessHandle!() : null;
+  try {
+    if (syncHandle && offset === 0) {
+      syncHandle.truncate(0);
     }
 
-    const end = total > 0 ? Math.min(offset + CHUNK_BYTES - 1, total - 1) : offset + CHUNK_BYTES - 1;
-    const response = await fetch(url, {
-      headers: { Range: `bytes=${offset}-${end}` },
-      signal
-    });
-
-    if (!response.ok && response.status !== 206) {
-      throw new Error(`Download failed (${response.status}) for ${fileName}`);
-    }
-
-    const respEtag = response.headers.get('etag') || '';
-    const isPartial = response.status === 206;
-    const rangeTotal = parseContentRangeTotal(response.headers.get('content-range'));
-    const contentLength = Number(response.headers.get('content-length')) || 0;
-
-    if (rangeTotal > 0) {
-      total = rangeTotal;
-    } else if (!isPartial && contentLength > 0) {
-      total = contentLength;
-    }
-
-    if ((!isPartial && offset > 0) || (etag && respEtag && etag !== respEtag)) {
-      offset = 0;
-    }
-    if (respEtag) etag = respEtag;
-
-    const writable = await fileHandle.createWritable({ keepExistingData: offset > 0 });
-    let closed = false;
-    try {
-      if (offset === 0) {
-        await writable.truncate(0);
-      } else {
-        await writable.seek(offset);
+    while (total === 0 || offset < total) {
+      if (signal?.aborted) {
+        throw new DOMException('Model setup was cancelled.', 'AbortError');
       }
 
-      if (!response.body) {
-        const buf = new Uint8Array(await response.arrayBuffer());
-        await writable.write(buf);
-        offset += buf.byteLength;
-        onProgress?.(offset, total);
-      } else {
-        const reader = response.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          await writable.write(value);
-          offset += value.byteLength;
-          onProgress?.(offset, total);
-        }
-      }
-      await writable.close();
-      closed = true;
-      await writeMeta(dir, {
-        total,
-        etag,
-        complete: total > 0 && offset >= total,
-        updatedAt: Date.now()
+      const end = total > 0 ? Math.min(offset + CHUNK_BYTES - 1, total - 1) : offset + CHUNK_BYTES - 1;
+      const response = await fetch(url, {
+        headers: { Range: `bytes=${offset}-${end}` },
+        signal
       });
-    } catch (error) {
-      if (!closed) {
+
+      if (!response.ok && response.status !== 206) {
+        throw new Error(`Download failed (${response.status}) for ${fileName}`);
+      }
+
+      const respEtag = response.headers.get('etag') || '';
+      const isPartial = response.status === 206;
+      const rangeTotal = parseContentRangeTotal(response.headers.get('content-range'));
+      const contentLength = Number(response.headers.get('content-length')) || 0;
+
+      if (rangeTotal > 0) {
+        total = rangeTotal;
+      } else if (!isPartial && contentLength > 0) {
+        total = contentLength;
+      }
+
+      if ((!isPartial && offset > 0) || (etag && respEtag && etag !== respEtag)) {
+        offset = 0;
+        if (syncHandle) syncHandle.truncate(0);
+      }
+      if (respEtag) etag = respEtag;
+
+      if (syncHandle) {
         try {
+          if (!response.body) {
+            const buf = new Uint8Array(await response.arrayBuffer());
+            writeAllSync(syncHandle, buf, offset);
+            offset += buf.byteLength;
+            onProgress?.(offset, total);
+          } else {
+            const reader = response.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              writeAllSync(syncHandle, value, offset);
+              offset += value.byteLength;
+              onProgress?.(offset, total);
+            }
+          }
+          syncHandle.flush();
+          await writeMeta(dir, {
+            total,
+            etag,
+            complete: total > 0 && offset >= total,
+            bytes: offset,
+            updatedAt: Date.now()
+          });
+        } catch (error) {
+          syncHandle.flush();
+          await writeMeta(dir, {
+            total,
+            etag,
+            complete: false,
+            bytes: offset,
+            updatedAt: Date.now()
+          }).catch(() => undefined);
+          throw error;
+        }
+      } else {
+        const writable = await fileHandle.createWritable({ keepExistingData: offset > 0 });
+        let closed = false;
+        try {
+          if (offset === 0) {
+            await writable.truncate(0);
+          } else {
+            await writable.seek(offset);
+          }
+
+          if (!response.body) {
+            const buf = new Uint8Array(await response.arrayBuffer());
+            await writable.write(buf);
+            offset += buf.byteLength;
+            onProgress?.(offset, total);
+          } else {
+            const reader = response.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              await writable.write(value);
+              offset += value.byteLength;
+              onProgress?.(offset, total);
+            }
+          }
           await writable.close();
-        } catch {
-          // Ignore close errors during abort.
+          closed = true;
+          await writeMeta(dir, {
+            total,
+            etag,
+            complete: total > 0 && offset >= total,
+            bytes: offset,
+            updatedAt: Date.now()
+          });
+        } catch (error) {
+          if (!closed) {
+            try {
+              await writable.close();
+            } catch {
+              // Ignore close errors during abort.
+            }
+          }
+          await writeMeta(dir, {
+            total,
+            etag,
+            complete: false,
+            bytes: offset,
+            updatedAt: Date.now()
+          }).catch(() => undefined);
+          throw error;
         }
       }
-      await writeMeta(dir, {
-        total,
-        etag,
-        complete: false,
-        updatedAt: Date.now()
-      }).catch(() => undefined);
-      throw error;
     }
+  } finally {
+    syncHandle?.close();
   }
 
-  const completedFile = await fileHandle.getFile();
-  return new Uint8Array(await completedFile.arrayBuffer());
+  return readOpfsFileBytes(fileHandle);
 }
