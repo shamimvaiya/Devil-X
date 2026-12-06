@@ -613,15 +613,15 @@ async function renderModels(): Promise<void> {
   for (const { model, cached, partial } of states) {
     const isActiveDownload = activeDownloadModelId === model.id && (downloading || Boolean(inlineModelPromises[model.mode]));
     const hasPartial = Boolean(partial && partial.bytes > 0 && !partial.complete);
+    const confirmedId = getConfirmedModelId();
+    const isConfirmed = confirmedId === model.id && cached;
     const card = document.createElement('article');
-    card.className = `model-entry ${selectedModel().id === model.id ? 'selected' : ''}`;
+    card.className = `model-entry ${isConfirmed ? 'selected' : ''}`;
     const copy = document.createElement('div');
     copy.innerHTML = `<h3></h3><p></p><div class="model-meta"></div>`;
     copy.querySelector('h3')!.textContent = model.name;
     copy.querySelector('p')!.textContent = model.description;
     const meta = copy.querySelector('.model-meta')!;
-    const confirmedId = getConfirmedModelId();
-    const isConfirmed = confirmedId === model.id && cached;
     const statusBadge = isConfirmed
       ? 'Selected'
       : cached
